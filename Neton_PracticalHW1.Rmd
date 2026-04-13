@@ -1,0 +1,1111 @@
+---
+title: 'Neton DATA 5322: Technical Appendix – Predicting Youth Alcohol Use with Decision Trees'
+author: "Jack Neton"
+date: "2026-04-12"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    toc_float: true
+    number_sections: true
+---
+ 
+```{r, echo = FALSE}
+# Course: DATA 5322 | Statistical Machine Learning II
+# Purpose: Investigate factors correlated with youth alcohol use using decision tree methods.
+# Date: April 12, 2026
+# Author: Jack Neton
+```
+ 
+# **Project Goal**
+
+This analysis uses decision tree methods to explore what predicts alcohol use among youth under 18, using data from the 2023 NSDUH survey. 
+
+Three versions of the problem are modeled: whether a youth has ever used alcohol (binary), how frequently they drink (multi-class: None, Occasional, Frequent), and how many days per year past-year users drank (regression). Predictors include youth experience variables like peer norms and parental involvement, plus basic demographics. Substance use variables are excluded to avoid leakage. 
+
+Single trees, bagging, random forests, and gradient boosting are compared to see how much ensemble methods improve on a basic tree and which predictors matter most.
+
+
+```{r, echo = FALSE}
+# Clear environment of variables and functions
+rm(list = ls(all = TRUE))
+ 
+# Clear environment of packages
+if(is.null(sessionInfo()$otherPkgs) == FALSE)
+  lapply(paste("package:", names(sessionInfo()$otherPkgs), sep=""),
+         detach, character.only = TRUE, unload = TRUE)
+```
+ 
+# Load packages
+ 
+```{r setup, message = FALSE, warning = FALSE}
+# The tidyverse package contains ggplot2, dplyr, and several other packages we will use
+library(tidyverse)
+ 
+# The knitr package contains table formatting functions
+library(knitr)
+ 
+# The ggthemes package contains themes for graph design
+library(ggthemes)
+ 
+# The tree package fits classification and regression trees (CART)
+library(tree)
+ 
+# The randomForest package implements bagging and random forests
+library(randomForest)
+ 
+# The gbm package implements gradient boosted trees
+library(gbm)
+```
+
+# Load data
+ 
+```{r}
+# Load pre-processed youth drug use data (CSV from YouthParse.R output)
+df_raw <- read_csv("youth_data.csv", show_col_types = FALSE)
+```
+ 
+```{r}
+glimpse(df_raw)
+```
+ 
+**Comments**
+ 
++ The dataset contains `r nrow(df_raw)` observations across `r ncol(df_raw)` variables — a subset of the full NSDUH 2023 survey filtered to respondents under 18 (via non-NA SCHFELT).
++ All columns are numeric at this stage; factor conversions will be applied in the next section.
++ No additional NA filtering is needed at load time 
+  — complete case analysis will be handled per-model below.
+ 
+# Inspect and prepare data
+ 
+## Define column groups
+ 
+```{r}
+# Substance use variables — 19 total (per YouthParse.R substance_cols)
+substance_cols <- c('IRALCFY', 'IRMJFY', 'IRCIGFM', 'IRSMKLSS30N', 'IRALCFM', 'IRMJFM',
+                    'IRCIGAGE', 'IRSMKLSSTRY', 'IRALCAGE', 'IRMJAGE',
+                    'MRJFLAG', 'ALCFLAG', 'TOBFLAG',
+                    'ALCYDAYS', 'MRJYDAYS', 'ALCMDAYS', 'MRJMDAYS', 'CIGMDAYS', 'SMKLSMDAYS')
+```
+
+```{r}
+# Youth experience variables: all columns between SMKLSMDAYS and IRSEX in the CSV
+# (matching the cbind(df_substance, df_youth, df_demog) order in YouthParse.R)
+smkls_idx             <- which(names(df_raw) == "SMKLSMDAYS")
+irsex_idx             <- which(names(df_raw) == "IRSEX")
+youth_experience_cols <- names(df_raw)[(smkls_idx + 1):(irsex_idx - 1)]
+```
+
+```{r}
+# Demographic variables — 13 total (per YouthParse.R demographic_cols)
+demographic_cols <- c('IRSEX', 'NEWRACE2', 'HEALTH2', 'EDUSCHLGO', 'EDUSCHGRD2', 'EDUSKPCOM',
+                      'IMOTHER', 'IFATHER', 'INCOME', 'GOVTPROG', 'POVERTY3', 'PDEN10', 'COUTYP4')
+```
+
+ 
+```{r}
+cat("Youth experience variables:", length(youth_experience_cols), "\n")
+cat("Demographic variables:     ", length(demographic_cols), "\n")
+cat("Total predictors:          ", length(c(youth_experience_cols, demographic_cols)), "\n")
+```
+ 
+**Comments**
+ 
++ Youth experience variables (SCHFELT through RLGFRND) cover parental involvement, peer norms, school attitudes, delinquent behaviors, and drug education 
+  - 47 variables total.
++ Demographic variables include sex, race, health, school attendance, parental presence, income, poverty level, and metro status
+  - 13 variables.
++ Substance use variables are excluded from all predictor sets to prevent data leakage.
+  - For example, `IRALCAGE` (age of first alcohol use) would trivially predict `ALCFLAG` (ever used alcohol) and should not be a feature.
+ 
+## Apply factor conversions
+ 
+```{r}
+df <- df_raw
+ 
+# Unordered factor columns (per YouthParse.R unordered_factor_cols)
+unordered_factor_cols <- c(youth_experience_cols,
+                           'MRJFLAG', 'ALCFLAG', 'TOBFLAG',
+                           'IRSEX', 'NEWRACE2', 'EDUSCHLGO', 'IMOTHER', 'IFATHER',
+                           'GOVTPROG', 'PDEN10', 'COUTYP4')
+ 
+# Ordered factor columns (per YouthParse.R ordered_factor_cols)
+ordered_factor_cols <- c('EDUSCHGRD2', 'HEALTH2', 'POVERTY3', 'INCOME')
+ 
+df[unordered_factor_cols] <- lapply(df[unordered_factor_cols], factor)
+df[ordered_factor_cols]   <- lapply(df[ordered_factor_cols], factor, ordered = TRUE)
+```
+ 
+```{r}
+# Confirm structure of a sample of key columns
+str(df[, c("ALCFLAG", "IRSEX", "HEALTH2", "POVERTY3", "SCHFELT")])
+```
+ 
+**Comments**
+ 
++ Factor conversions match the scheme in YouthParse.R exactly.
++ Ordered factors (HEALTH2, POVERTY3, INCOME, EDUSCHGRD2) encode variables with a natural rank ordering — e.g., "Poor" < "Fair" < "Good" < "Excellent" for HEALTH2.
++ Unordered factors include binary flags and all nominal categorical variables.
+ 
+## Handle special codes and recode for readability
+ 
+```{r}
+# EDUSKPCOM: days skipped school in past month
+# Valid range: 1–30 days. Codes 94/97/98/99 = don't know / refused / blank — recode to NA
+df$EDUSKPCOM[df$EDUSKPCOM > 30] <- NA
+ 
+# ALCFLAG: recode factor levels from 0/1 to human-readable labels
+levels(df$ALCFLAG) <- c("Never Used", "Ever Used")
+ 
+# IRSEX: recode factor levels from 1/2 to human-readable labels
+levels(df$IRSEX) <- c("Male", "Female")
+```
+ 
+```{r}
+table(df$ALCFLAG, useNA = "ifany")
+```
+ 
+**Comments**
+ 
++ EDUSKPCOM codes above 30 are administrative skip responses, not actual school days missed. 
+  - Leaving them in as numerics would distort any numeric splits in tree models.
++ Relabeling ALCFLAG and IRSEX makes tree text output and confusion matrices directly interpretable without consulting the codebook.
+ 
+## Create multi-class alcohol frequency response variable
+ 
+```{r}
+# ALCYDAYS codebook: 1=1-2 days, 2=3-5 days, 3=6-24 days, 4=25-52 days, 5=53-365 days, 6=none
+# Collapse to 3 meaningful classes for the multi-class problem
+df$ALC_FREQ <- case_when(
+  df$ALCYDAYS == 6             ~ "None",        # no alcohol use in past year
+  df$ALCYDAYS %in% c(1, 2)    ~ "Occasional",  # 1–5 days per year
+  df$ALCYDAYS %in% c(3, 4, 5) ~ "Frequent",    # 6+ days per year
+  TRUE                         ~ NA_character_
+) |> factor(levels = c("None", "Occasional", "Frequent"))
+```
+ 
+```{r}
+table(df$ALC_FREQ, useNA = "ifany")
+```
+ 
+**Comments**
+ 
++ The 6-level ALCYDAYS variable is collapsed into 3 classes that are both meaningful and tractable for classification.
++ "None" is the majority class
+  - the None/Occasional boundary will be the hardest decision to learn because 1–5 days per year is very close to zero.
++ NAs arise from respondents who skipped this question entirely and will be removed by na.omit() at modeling time.
+ 
+## Define shared predictor set and gbm utility function
+ 
+```{r}
+# Final predictor set used across all three modeling problems
+predictor_cols <- c(youth_experience_cols, demographic_cols)
+ 
+# Utility: convert all factor predictors to numeric (required for gbm)
+factorize_to_numeric <- function(df_in, response_col) {
+  cols <- setdiff(names(df_in), response_col)
+  df_in[cols] <- lapply(df_in[cols], function(x) if (is.factor(x)) as.numeric(x) else x)
+  df_in
+}
+```
+ 
+**Comments**
+ 
++ All 60 predictors (47 youth experience + 13 demographic) are used consistently across all three problem types.
++ factorize_to_numeric() is a helper needed for gbm, which does not natively handle R factor objects in all versions.
+ 
+---
+ 
+# Binary Classification: Ever Used Alcohol? (`ALCFLAG`)
+ 
+## Prepare binary dataset
+ 
+```{r}
+# Subset to predictor columns + response; drop rows with any NA
+df_binary <- df[, c(predictor_cols, "ALCFLAG")] |> na.omit()
+ 
+cat("Complete cases:", nrow(df_binary), "\n")
+cat("Class distribution:\n")
+print(table(df_binary$ALCFLAG))
+```
+ 
+```{r}
+# 70/30 train/test split
+set.seed(42)
+train_b      <- sample(1:nrow(df_binary), 0.7 * nrow(df_binary))
+train_binary <- df_binary[ train_b, ]
+test_binary  <- df_binary[-train_b, ]
+ 
+cat("Training set:", nrow(train_binary), "observations\n")
+cat("Test set:    ", nrow(test_binary),  "observations\n")
+```
+ 
+**Comments**
+ 
++ Complete case analysis (na.omit) removes any row with a missing predictor or response value.
++ A consistent 70/30 split and set.seed(42) are used across all three problems for reproducibility.
++ The class distribution informs whether the majority-class baseline will be a meaningful benchmark.
+ 
+## Single Decision Tree
+ 
+### Fit full tree
+ 
+```{r}
+tree_binary <- tree(ALCFLAG ~ ., data = train_binary)
+summary(tree_binary)
+```
+ 
+```{r, fig.width = 10, fig.height = 6}
+plot(tree_binary)
+text(tree_binary, pretty = 0, cex = 0.65)
+title("Full Classification Tree: Ever Used Alcohol")
+```
+ 
+**Comments**
+ 
++ The full tree is grown without any size constraint, allowing the algorithm to split until nodes are pure or no split reduces deviance.
++ summary() reports the variables used at internal nodes, number of terminal nodes, and training misclassification rate.
++ Variables appearing in the first few splits are the strongest predictors of ever having used alcohol.
+ 
+### Cross-validated pruning
+ 
+```{r}
+set.seed(42)
+cv_binary   <- cv.tree(tree_binary, FUN = prune.misclass)
+best_size_b <- cv_binary$size[which.min(cv_binary$dev)]
+ 
+cv_df_b <- data.frame(
+  size  = cv_binary$size,
+  error = cv_binary$dev
+)
+ 
+ggplot(cv_df_b, aes(x = size, y = error)) +
+  geom_line(color = "#2E45B8", linewidth = 1) +
+  geom_point(color = "#2E45B8", size = 2.5) +
+  geom_vline(xintercept = best_size_b, linetype = "dashed", color = "red") +
+  labs(
+    title    = "CV Misclassification Error vs. Tree Size",
+    subtitle = "Binary Classification: Ever Used Alcohol",
+    x = "Number of Terminal Nodes",
+    y = "CV Misclassification Count"
+  ) +
+  theme(plot.title = element_text(face = "bold"),
+        axis.title = element_text(size = 10)) +
+  theme_economist()
+```
+ 
+```{r}
+cat("Optimal pruned tree size:", best_size_b, "terminal nodes\n")
+```
+ 
+**Comments**
+ 
++ cv.tree() runs 10-fold cross-validation and evaluates misclassification error (FUN = prune.misclass) for trees of decreasing size.
++ The red dashed line marks the optimal terminal node count — the smallest tree achieving the lowest CV misclassification count.
++ CV selected 4 nodes = the same as the full tree, so no pruning actually occurred.
+ 
+### Fit pruned tree and evaluate
+ 
+```{r, fig.width = 9, fig.height = 5}
+prune_binary <- prune.misclass(tree_binary, best = best_size_b)
+ 
+plot(prune_binary)
+text(prune_binary, pretty = 0, cex = 0.75)
+title("Pruned Classification Tree: Ever Used Alcohol")
+```
+ 
+```{r}
+pred_tree_b <- predict(prune_binary, test_binary, type = "class")
+tree_b_err  <- mean(pred_tree_b != test_binary$ALCFLAG)
+ 
+cat("Pruned single tree test error:", round(tree_b_err, 4), "\n")
+cat("\nConfusion Matrix:\n")
+print(table(Predicted = pred_tree_b, Actual = test_binary$ALCFLAG))
+```
+ 
+**Comments**
+ 
++ The pruned tree is evaluated on the held-out test set using predict(..., type = "class") to obtain hard class labels.
++ The confusion matrix reveals which class is harder to predict 
+  — typically "Ever Used" in an imbalanced dataset.
++ tree_b_err is stored for the model comparison step.
+ 
+**Overall:** The single pruned decision tree provides the most interpretable model. Every decision rule from root to leaf can be read and explained directly. The path from root to an "Ever Used" terminal node communicates a coherent social risk profile. While interpretable, the single tree is susceptible to high variance.
+ 
+## Bagging
+ 
+**Pre-modeling comments**
+ 
++ Bagging sets mtry = p (all 60 predictors at every split), growing 300 trees on independent bootstrap samples and aggregating via majority vote.
++ The key benefit is variance reduction; OOB error provides a built-in, unbiased test error estimate without requiring a separate validation set.
+ 
+```{r}
+set.seed(42)
+bag_binary <- randomForest(
+  ALCFLAG ~ .,
+  data       = train_binary,
+  mtry       = length(predictor_cols),   # all predictors = pure bagging
+  importance = TRUE,
+  ntree      = 300
+)
+ 
+bag_binary
+```
+ 
+```{r}
+pred_bag_b <- predict(bag_binary, test_binary)
+bag_b_err  <- mean(pred_bag_b != test_binary$ALCFLAG)
+ 
+cat("Bagging test error:", round(bag_b_err, 4), "\n")
+cat("\nConfusion Matrix:\n")
+print(table(Predicted = pred_bag_b, Actual = test_binary$ALCFLAG))
+```
+ 
+**Comments**
+ 
++ Setting mtry = length(predictor_cols) = 60 forces all predictors to be considered at every split — the defining characteristic of bagging vs random forests.
++ ntree = 300 is sufficient
+  - the printed OOB error stabilizes well before 300 trees.
++ Bagging reduces variance relative to the single tree by averaging predictions across many independently-trained trees.
+ 
+**Overall:** Bagging improves on the single tree by averaging 300 bootstrap trees, smoothing out the variance inherent in any individual split sequence. The OOB error estimate confirms that test performance improves without requiring an additional validation set. 
+
+The improvement over the single tree is attributable entirely to variance reduction.
+ 
+## Random Forest
+ 
+### Tune mtry
+ 
+```{r}
+set.seed(42)
+p_b       <- length(predictor_cols)
+mtry_vals <- sort(unique(c(5, 10, 20, floor(sqrt(p_b)), p_b)))
+mtry_df_b <- data.frame(mtry = mtry_vals, oob_error = NA_real_)
+ 
+for (i in seq_along(mtry_vals)) {
+  rf_tmp <- randomForest(ALCFLAG ~ ., data = train_binary,
+                         mtry = mtry_vals[i], ntree = 200)
+  mtry_df_b$oob_error[i] <- rf_tmp$err.rate[200, "OOB"]
+}
+```
+ 
+```{r}
+ggplot(mtry_df_b, aes(x = mtry, y = oob_error)) +
+  geom_line(color = "#2E45B8", linewidth = 1) +
+  geom_point(color = "#2E45B8", size = 3) +
+  annotate("text", x = p_b * 0.95, y = max(mtry_df_b$oob_error),
+           label = "← Bagging (mtry = p)", hjust = 1, size = 3.5) +
+  labs(
+    title    = "Random Forest OOB Error vs. mtry",
+    subtitle = "Binary Classification: Ever Used Alcohol",
+    x = "mtry (predictors considered at each split)",
+    y = "OOB Misclassification Rate"
+  ) +
+  theme(plot.title = element_text(face = "bold"),
+        axis.title = element_text(size = 10)) +
+  theme_economist()
+```
+ 
+**Comments**
+ 
++ Five mtry values are evaluated: 5, 10, 20, floor(sqrt(60)) about 7, and 60 (bagging).
++ The OOB error is read from position [200, "OOB"] in the err.rate matrix.
++ The optimal mtry decorrelates the trees enough to reduce variance beyond pure bagging while retaining predictive strength at each individual split.
+ 
+### Fit best random forest
+ 
+```{r}
+best_mtry_b <- mtry_df_b$mtry[which.min(mtry_df_b$oob_error)]
+cat("Best mtry:", best_mtry_b, "\n")
+ 
+set.seed(42)
+rf_binary <- randomForest(
+  ALCFLAG ~ .,
+  data       = train_binary,
+  mtry       = best_mtry_b,
+  importance = TRUE,
+  ntree      = 300
+)
+```
+ 
+```{r}
+pred_rf_b <- predict(rf_binary, test_binary)
+rf_b_err  <- mean(pred_rf_b != test_binary$ALCFLAG)
+ 
+cat("Random Forest test error:", round(rf_b_err, 4), "\n")
+cat("\nConfusion Matrix:\n")
+print(table(Predicted = pred_rf_b, Actual = test_binary$ALCFLAG))
+```
+ 
+### Variable importance
+ 
+```{r}
+imp_rf_b <- as.data.frame(importance(rf_binary)) |>
+  rownames_to_column("Variable") |>
+  arrange(desc(MeanDecreaseGini)) |>
+  head(15)
+ 
+ggplot(imp_rf_b, aes(x = reorder(Variable, MeanDecreaseGini),
+                     y = MeanDecreaseGini)) +
+  geom_bar(stat = "identity", fill = "#2E45B8") +
+  coord_flip() +
+  labs(
+    title    = "Top 15 Predictors: Random Forest",
+    subtitle = "Binary Classification: Ever Used Alcohol (Mean Decrease Gini)",
+    x = "Predictor",
+    y = "Mean Decrease Gini"
+  ) +
+  theme(plot.title = element_text(face = "bold"),
+        axis.title = element_text(size = 10)) +
+  theme_economist()
+```
+ 
+**Comments**
+ 
++ Mean Decrease Gini measures the average reduction in node impurity attributable to each predictor across all 300 trees 
+  — higher values indicate more important predictors.
++ Predictors at the top of the chart reflect peer and parental social modeling as the primary drivers of youth alcohol use.
+  -  the binary single tree used only STNDALC and YFLMJMO,
+ 
+**Overall:** Random forests improve on bagging by randomly restricting the predictor pool at each split, decorrelating the trees. When one dominant predictor (for ex peer marijuana use) would otherwise appear in the root of nearly every bagged tree, RF forces diversity by excluding it from some splits. This reduces correlation between trees and lowers ensemble variance further. The variable importance output provides a principled, model-based ranking of predictor relevance.
+ 
+## Gradient Boosted Trees
+ 
+**Pre-modeling comments**
+ 
++ gbm requires a numeric 0/1 response for the bernoulli distribution. Factor levels "Never Used" (1) and "Ever Used" (2) are converted via as.numeric() - 1 to yield 0/1.
++ All factor predictors are converted to numeric using the factorize_to_numeric() helper.
++ Shrinkage (lambda) is the primary tuning parameter.
+
+### Tune shrinkage
+ 
+```{r}
+# Convert response and predictors to numeric for gbm
+train_bgbm         <- factorize_to_numeric(train_binary, "ALCFLAG")
+train_bgbm$ALCFLAG <- as.numeric(train_binary$ALCFLAG) - 1   # 0 = Never, 1 = Ever
+ 
+test_bgbm          <- factorize_to_numeric(test_binary, "ALCFLAG")
+test_bgbm$ALCFLAG  <- as.numeric(test_binary$ALCFLAG)  - 1
+```
+ 
+```{r}
+set.seed(42)
+lambda_vals  <- c(0.001, 0.005, 0.01, 0.05, 0.1, 0.2)
+boost_tune_b <- data.frame(lambda = lambda_vals, test_error = NA_real_)
+ 
+for (i in seq_along(lambda_vals)) {
+  boost_tmp <- gbm(
+    ALCFLAG ~ .,
+    data              = train_bgbm,
+    distribution      = "bernoulli",
+    n.trees           = 500,
+    shrinkage         = lambda_vals[i],
+    interaction.depth = 3,
+    verbose           = FALSE
+  )
+  prob_tmp  <- predict(boost_tmp, test_bgbm, n.trees = 500, type = "response")
+  pred_tmp  <- ifelse(prob_tmp > 0.5, 1, 0)
+  boost_tune_b$test_error[i] <- mean(pred_tmp != test_bgbm$ALCFLAG)
+}
+```
+ 
+```{r}
+ggplot(boost_tune_b, aes(x = lambda, y = test_error)) +
+  geom_line(color = "#2E45B8", linewidth = 1) +
+  geom_point(color = "#2E45B8", size = 3) +
+  scale_x_log10() +
+  labs(
+    title    = "Boosting Test Error vs. Shrinkage",
+    subtitle = "Binary Classification: Ever Used Alcohol",
+    x        = "Shrinkage (log scale)",
+    y        = "Test Misclassification Rate"
+  ) +
+  theme(plot.title = element_text(face = "bold"),
+        axis.title = element_text(size = 10)) +
+  theme_economist()
+```
+ 
+**Comments**
+ 
++ Six shrinkage values are tested on a log scale from 0.001 to 0.2 with 500 trees each.
++ Smaller lambda (0.001–0.01) shrinks each tree's contribution, requiring more trees to converge but typically generalizing better.
++ Larger lambda(0.1–0.2) learns quickly but risks overfitting with only 500 trees.
+  - The optimal lambda selected here (0.05) reflects a balance between learning speed and generalization.
+ 
+### Fit best boosting model
+ 
+```{r}
+best_lambda_b <- lambda_vals[which.min(boost_tune_b$test_error)]
+cat("Best shrinkage:", best_lambda_b, "\n")
+ 
+set.seed(42)
+boost_binary <- gbm(
+  ALCFLAG ~ .,
+  data              = train_bgbm,
+  distribution      = "bernoulli",
+  n.trees           = 500,
+  shrinkage         = best_lambda_b,
+  interaction.depth = 3,
+  verbose           = FALSE
+)
+```
+ 
+```{r}
+prob_boost_b <- predict(boost_binary, test_bgbm, n.trees = 500, type = "response")
+pred_boost_b <- ifelse(prob_boost_b > 0.5, 1, 0)
+boost_b_err  <- mean(pred_boost_b != test_bgbm$ALCFLAG)
+ 
+cat("Boosting test error:", round(boost_b_err, 4), "\n")
+cat("\nConfusion Matrix:\n")
+print(table(Predicted = pred_boost_b, Actual = test_bgbm$ALCFLAG))
+```
+ 
+### Variable importance
+ 
+```{r}
+imp_boost_b <- summary(boost_binary, plotit = FALSE) |> head(15)
+ 
+ggplot(imp_boost_b, aes(x = reorder(var, rel.inf), y = rel.inf)) +
+  geom_bar(stat = "identity", fill = "#2E45B8") +
+  coord_flip() +
+  labs(
+    title    = "Top 15 Predictors: Gradient Boosted Tree",
+    subtitle = "Binary Classification: Ever Used Alcohol (Relative Influence %)",
+    x        = "Predictor",
+    y        = "Relative Influence (%)"
+  ) +
+  theme(plot.title = element_text(face = "bold"),
+        axis.title = element_text(size = 10)) +
+  theme_economist()
+```
+ 
+**Comments**
+ 
++ Relative influence measures the fractional improvement in squared error that each predictor contributes across all 500 trees
+  — values sum to 100.
++ The consistency of the top predictors across RF importance and boosting influence strengthens confidence that these variables are genuinely associated with alcohol use.
++ Boosting's sequential error correction typically assigns importance more sharply than the RF's averaging 
+  — a few predictors tend to dominate.
+ 
+**Overall:** Gradient boosting reduces both bias and variance by sequentially fitting small trees to the residuals of the current ensemble. The learning rate tuning confirms a moderate lambda is optimal: slow enough to generalize, fast enough to converge in 500 trees. Like RF, boosting's importance chart highlights peer drug use and parental modeling as the dominant predictors. This finding is consistent and interpretable.
+ 
+## Binary Classification: Model Comparison
+ 
+```{r}
+compare_b <- data.frame(
+  Model      = c("Single Tree (Pruned)", "Bagging", "Random Forest", "Boosting"),
+  Test_Error = round(c(tree_b_err, bag_b_err, rf_b_err, boost_b_err), 4),
+  Accuracy   = round(1 - c(tree_b_err, bag_b_err, rf_b_err, boost_b_err), 4)
+)
+ 
+print(compare_b)
+```
+ 
+```{r}
+ggplot(compare_b, aes(x = reorder(Model, -Test_Error),
+                      y = Test_Error, fill = Model)) +
+  geom_col(width = 0.4, show.legend = FALSE) +
+  scale_fill_manual(values = c(
+    "Single Tree (Pruned)" = "grey70",
+    "Bagging"              = "#0066CC",
+    "Random Forest"        = "#2E45B8",
+    "Boosting"             = "#E3120B"
+  )) +
+  coord_flip() +
+  labs(
+    title    = "Model Comparison: Binary Classification",
+    subtitle = "Ever Used Alcohol – Test Misclassification Rate",
+    x = NULL,
+    y = "Test Error Rate"
+  ) +
+  theme(plot.title = element_text(face = "bold"),
+        axis.title = element_text(size = 10)) +
+  theme_economist()
+```
+ 
+**Comments**
+ 
++ Ensemble methods consistently outperform the pruned single tree by reducing variance through aggregation.
++ Random forests improve on bagging by decorrelating trees; boosting further corrects residuals sequentially.
++ The bar chart highlights the incremental benefit of each method
+ 
+---
+ 
+# Multi-Class Classification: Alcohol Use Frequency (`ALC_FREQ`)
+ 
+## Prepare multi-class dataset
+ 
+```{r}
+# Subset to predictor columns + 3-class response; drop rows with any NA
+df_multi <- df[, c(predictor_cols, "ALC_FREQ")] |> na.omit()
+ 
+cat("Complete cases:", nrow(df_multi), "\n")
+cat("Class distribution:\n")
+print(table(df_multi$ALC_FREQ))
+```
+ 
+```{r}
+# 70/30 train/test split
+set.seed(42)
+train_m     <- sample(1:nrow(df_multi), 0.7 * nrow(df_multi))
+train_multi <- df_multi[ train_m, ]
+test_multi  <- df_multi[-train_m, ]
+ 
+cat("Training set:", nrow(train_multi), "observations\n")
+cat("Test set:    ", nrow(test_multi),  "observations\n")
+```
+ 
+**Comments**
+ 
++ ALC_FREQ is the 3-class variable (None / Occasional / Frequent) derived from ALCYDAYS.
++ The majority class ("None") forms the naive baseline 
+  — any model should substantially exceed it.
++ The None/Occasional boundary is expected to be the hardest to learn, as 1–5 drinking days per year is close to zero and the predictor profiles are similar.
+ 
+## Single Decision Tree
+ 
+### Fit full tree
+ 
+```{r}
+tree_multi <- tree(ALC_FREQ ~ ., data = train_multi)
+summary(tree_multi)
+```
+ 
+```{r, fig.width = 10, fig.height = 6}
+plot(tree_multi)
+text(tree_multi, pretty = 0, cex = 0.65)
+title("Full Classification Tree: Alcohol Use Frequency (3 Classes)")
+```
+ 
+**Comments**
+ 
++ The full multi-class tree grows until nodes are pure or no further split reduces deviance.
++ Gini impurity at multi-class nodes accounts for all three class proportions simultaneously.
++ Variables at early splits are the strongest separators of the three frequency classes.
+ 
+### Cross-validated pruning
+ 
+```{r}
+set.seed(42)
+cv_multi    <- cv.tree(tree_multi, FUN = prune.misclass)
+best_size_m <- cv_multi$size[which.min(cv_multi$dev)]
+ 
+cv_df_m <- data.frame(
+  size  = cv_multi$size,
+  error = cv_multi$dev
+)
+ 
+ggplot(cv_df_m, aes(x = size, y = error)) +
+  geom_line(color = "#2E45B8", linewidth = 1) +
+  geom_point(color = "#2E45B8", size = 2.5) +
+  geom_vline(xintercept = best_size_m, linetype = "dashed", color = "red") +
+  labs(
+    title    = "CV Misclassification Error vs. Tree Size",
+    subtitle = "Multi-Class: Alcohol Use Frequency",
+    x = "Number of Terminal Nodes",
+    y = "CV Misclassification Count"
+  ) +
+  theme(plot.title = element_text(face = "bold"),
+        axis.title = element_text(size = 10)) +
+  theme_economist()
+```
+ 
+```{r}
+cat("Optimal pruned tree size:", best_size_m, "terminal nodes\n")
+```
+ 
+**Comments**
+ 
++ The CV error curve is used to select the smallest tree that achieves minimum misclassification, avoiding overfitting the training data.
+ 
+### Fit pruned tree and evaluate
+ 
+```{r, fig.width = 9, fig.height = 5}
+prune_multi <- prune.misclass(tree_multi, best = best_size_m)
+ 
+plot(prune_multi)
+text(prune_multi, pretty = 0, cex = 0.75)
+title("Pruned Classification Tree: Alcohol Use Frequency")
+```
+ 
+```{r}
+pred_tree_m <- predict(prune_multi, test_multi, type = "class")
+tree_m_err  <- mean(pred_tree_m != test_multi$ALC_FREQ)
+ 
+cat("Single tree test error:", round(tree_m_err, 4), "\n")
+cat("\nConfusion Matrix:\n")
+print(table(Predicted = pred_tree_m, Actual = test_multi$ALC_FREQ))
+```
+ 
+**Comments**
+ 
++ The confusion matrix for the 3-class problem reveals which boundaries are most difficult to predict.
+  - Misclassification between None and Occasional is expected to dominate. The two classes are semantically close and share similar predictor profiles.
++ Compare tree_m_err to the majority-class baseline rate to assess whether the tree adds meaningful predictive value.
+ 
+**Overall:** The pruned single tree gives a direct decision rule for classifying alcohol frequency. However, its performance on a 3-class problem is inherently more challenging than binary classification. The split sequence must simultaneously partition three regions of predictor space, and the None/Occasional boundary introduces unavoidable noise.
+ 
+## Random Forest
+ 
+```{r}
+set.seed(42)
+rf_multi <- randomForest(
+  ALC_FREQ ~ .,
+  data       = train_multi,
+  importance = TRUE,
+  ntree      = 300
+)
+ 
+rf_multi
+```
+ 
+```{r}
+pred_rf_m <- predict(rf_multi, test_multi)
+rf_m_err  <- mean(pred_rf_m != test_multi$ALC_FREQ)
+ 
+cat("Random Forest test error:", round(rf_m_err, 4), "\n")
+cat("\nConfusion Matrix:\n")
+print(table(Predicted = pred_rf_m, Actual = test_multi$ALC_FREQ))
+```
+ 
+```{r}
+imp_rf_m <- as.data.frame(importance(rf_multi)) |>
+  rownames_to_column("Variable") |>
+  arrange(desc(MeanDecreaseGini)) |>
+  head(15)
+ 
+ggplot(imp_rf_m, aes(x = reorder(Variable, MeanDecreaseGini),
+                     y = MeanDecreaseGini)) +
+  geom_bar(stat = "identity", fill = "#2E45B8") +
+  coord_flip() +
+  labs(
+    title    = "Top 15 Predictors: Random Forest",
+    subtitle = "Multi-Class: Alcohol Use Frequency (Mean Decrease Gini)",
+    x = "Predictor",
+    y = "Mean Decrease Gini"
+  ) +
+  theme(plot.title = element_text(face = "bold"),
+        axis.title = element_text(size = 10)) +
+  theme_economist()
+```
+ 
+**Comments**
+ 
++ The default mtry for classification is floor(sqrt(p)) is about floor(sqrt(60)) = 7 predictors per split.
++ The default mtry for multi-class random forests is floor(sqrt(p)) = floor(sqrt(60)) = 7 predictors per split.
++ Despite variance reduction, the random forest also fails to predict the Frequent class 
+  — both models' confusion matrices show a row of zeros for Frequent predictions. The severe class imbalance (Frequent ≈ 2.6% of cases) causes the ensemble to optimize for the majority classes.
++ The importance chart reveals which predictors most reliably distinguish "user vs. non-user" and "light vs. heavy user"
+
+**Overall:** The random forest reduces overall multi-class prediction error compared to the single tree. However, like the single tree, it fails to predict any observation as Frequent. The improvement in overall error rate reflects better separation of the None/Occasional boundary, not gains across all three classes.
+ 
+## Multi-Class Model Comparison
+ 
+```{r}
+compare_m <- data.frame(
+  Model      = c("Single Tree (Pruned)", "Random Forest"),
+  Test_Error = round(c(tree_m_err, rf_m_err), 4),
+  Accuracy   = round(1 - c(tree_m_err, rf_m_err), 4)
+)
+ 
+print(compare_m)
+```
+ 
+```{r}
+ggplot(compare_m, aes(x = reorder(Model, -Test_Error),
+                      y = Test_Error, fill = Model)) +
+  geom_col(width = 0.4, show.legend = FALSE) +
+  scale_fill_manual(values = c(
+    "Single Tree (Pruned)" = "grey70",
+    "Random Forest"        = "#2E45B8"
+  )) +
+  coord_flip() +
+  labs(
+    title    = "Model Comparison: Multi-Class Classification",
+    subtitle = "Alcohol Use Frequency – Test Misclassification Rate",
+    x = NULL,
+    y = "Test Error Rate"
+  ) +
+  theme(plot.title = element_text(face = "bold"),
+        axis.title = element_text(size = 10)) +
+  theme_economist()
+```
+ 
+**Comments**
+ 
++ Error rates in the multi-class problem are higher than in binary classification
++ Random forests improve overall error rate relative to the single tree, but this improvement is concentrated on the None/Occasional boundary. 
+  - Neither model predicts any observations as Frequent 
+  — the improvement does not extend to the minority class.
++ The irreducible difficulty of predicting Frequent use stems primarily from class imbalance (2.6% of cases), not just boundary complexity. 
+  - Standard ensemble methods do not solve this without additional techniques such as oversampling or class weighting.
+
+ 
+---
+ 
+# Regression: Annual Alcohol Days Among Past-Year Users (`IRALCFY`)
+ 
+## Prepare regression dataset
+ 
+```{r}
+# Filter to past-year drinkers: IRALCFY in range 1–365
+# 991 in IRALCFY = "never used" and would severely distort a regression model
+df_reg <- df[df$IRALCFY >= 1 & df$IRALCFY <= 365,
+             c(predictor_cols, "IRALCFY")] |>
+  na.omit()
+ 
+cat("Past-year drinkers (complete cases):", nrow(df_reg), "\n")
+cat("IRALCFY mean:  ", round(mean(df_reg$IRALCFY), 1), "days/year\n")
+cat("IRALCFY median:", median(df_reg$IRALCFY), "days/year\n")
+cat("IRALCFY range: ", paste(range(df_reg$IRALCFY), collapse = "–"), "\n")
+```
+ 
+```{r}
+ggplot(df_reg, aes(x = IRALCFY)) +
+  geom_histogram(bins = 30, fill = "#2E45B8", color = "white") +
+  labs(
+    title    = "Distribution of Annual Alcohol Days (Past-Year Users)",
+    subtitle = "Right-skewed: most youth who drink do so infrequently",
+    x = "Days of Alcohol Use Per Year",
+    y = "Count"
+  ) +
+  theme(plot.title = element_text(face = "bold"),
+        axis.title = element_text(size = 10)) +
+  theme_economist()
+```
+ 
+```{r}
+# 70/30 train/test split
+set.seed(42)
+train_r   <- sample(1:nrow(df_reg), 0.7 * nrow(df_reg))
+train_reg <- df_reg[ train_r, ]
+test_reg  <- df_reg[-train_r, ]
+ 
+cat("Training set:", nrow(train_reg), "observations\n")
+cat("Test set:    ", nrow(test_reg),  "observations\n")
+```
+ 
+**Comments**
+ 
++ IRALCFY is filtered to 1–365 to isolate past-year alcohol users. 
+  - Retaining 991 values would make the regression predict a mixture of "non-use" and "frequency of use," collapsing the binary and regression problems together inappropriately.
++ The right-skewed distribution indicates most drinking youth drink only occasionally. 
+  - This skew will make exact count prediction difficult.
++ Test performance is reported in RMSE (original units: days/year) for interpretability alongside MSE.
+ 
+## Single Regression Tree
+ 
+### Fit full tree
+ 
+```{r}
+tree_reg <- tree(IRALCFY ~ ., data = train_reg)
+summary(tree_reg)
+```
+ 
+```{r, fig.width = 10, fig.height = 6}
+plot(tree_reg)
+text(tree_reg, pretty = 0, cex = 0.65)
+title("Full Regression Tree: Annual Alcohol Days")
+```
+ 
+**Comments**
+ 
++ The regression tree minimizes RSS at each split rather than Gini impurity.
++ Each terminal node value is the mean IRALCFY of all training observations that reach that leaf.
++ Variables at early splits are the strongest predictors of how many days per year a drinking youth consumes alcohol.
+ 
+### Cross-validated pruning
+ 
+```{r}
+set.seed(42)
+cv_reg      <- cv.tree(tree_reg)   # default FUN = prune.tree (RSS-based)
+best_size_r <- cv_reg$size[which.min(cv_reg$dev)]
+ 
+cv_df_r <- data.frame(
+  size     = cv_reg$size,
+  deviance = cv_reg$dev
+)
+ 
+ggplot(cv_df_r, aes(x = size, y = deviance)) +
+  geom_line(color = "#2E45B8", linewidth = 1) +
+  geom_point(color = "#2E45B8", size = 2.5) +
+  geom_vline(xintercept = best_size_r, linetype = "dashed", color = "red") +
+  labs(
+    title    = "CV RSS vs. Tree Size",
+    subtitle = "Regression: Annual Alcohol Days",
+    x = "Number of Terminal Nodes",
+    y = "Cross-Validated RSS"
+  ) +
+  theme(plot.title = element_text(face = "bold"),
+        axis.title = element_text(size = 10)) +
+  theme_economist()
+```
+ 
+```{r}
+cat("Optimal pruned tree size:", best_size_r, "terminal nodes\n")
+```
+ 
+**Comments**
+ 
++ For regression, cv.tree() uses the default FUN = prune.tree which evaluates cross-validated RSS (residual sum of squares) rather than misclassification error.
++ The optimal size is the tree that minimizes CV RSS, balancing fit and complexity.
+ 
+### Fit pruned tree and evaluate
+ 
+```{r, fig.width = 9, fig.height = 5}
+prune_reg <- prune.tree(tree_reg, best = best_size_r)
+ 
+plot(prune_reg)
+text(prune_reg, pretty = 0, cex = 0.75)
+title("Pruned Regression Tree: Annual Alcohol Days")
+```
+ 
+```{r}
+pred_tree_r <- predict(prune_reg, test_reg)
+tree_r_mse  <- mean((pred_tree_r - test_reg$IRALCFY)^2)
+tree_r_rmse <- sqrt(tree_r_mse)
+ 
+cat("Single tree test MSE: ", round(tree_r_mse, 2), "\n")
+cat("Single tree test RMSE:", round(tree_r_rmse, 2), "days/year\n")
+```
+ 
+**Comments**
+ 
++ MSE and RMSE are both reported. RMSE is directly interpretable: on average, the tree's prediction is off by tree_r_rmse days per year.
++ The pruned tree's leaf values directly communicate predicted drinking frequency for each partition of predictor space.
++ Regression tree error is expected to be higher than classification error in proportional terms 
+  — exact counts are harder to predict than class membership.
+ 
+**Overall:** The single pruned regression tree stratifies youth who drink into groups with meaningfully different predicted annual drinking days. While interpretable, the high RMSE reflects the fundamental challenge of predicting a noisy continuous count from attitudinal and demographic predictors. 
+
+## Bagging
+ 
+**Pre-modeling comments**
+ 
++ Bagging for regression applies randomForest with mtry = p, averaging the predictions of 300 trees fit to bootstrap samples.
++ The OOB MSE is plotted against number of trees to verify that 300 trees is sufficient for convergence.
++ Permutation importance (% Increase in MSE) is used for regression 
+  — it measures how much test error increases when each variable's values are randomly shuffled.
+ 
+```{r}
+p_r <- length(predictor_cols)
+ 
+set.seed(42)
+bag_reg <- randomForest(
+  IRALCFY ~ .,
+  data       = train_reg,
+  mtry       = p_r,         # all predictors = bagging
+  importance = TRUE,
+  ntree      = 300
+)
+ 
+bag_reg
+```
+ 
+```{r}
+oob_df_r <- data.frame(
+  ntree   = seq_along(bag_reg$mse),
+  oob_mse = bag_reg$mse
+)
+ 
+ggplot(oob_df_r, aes(x = ntree, y = oob_mse)) +
+  geom_line(color = "#2E45B8", linewidth = 0.8) +
+  labs(
+    title    = "Bagging OOB MSE vs. Number of Trees",
+    subtitle = "Regression: Annual Alcohol Days",
+    x = "Number of Trees",
+    y = "OOB MSE"
+  ) +
+  theme(plot.title = element_text(face = "bold"),
+        axis.title = element_text(size = 10)) +
+  theme_economist()
+```
+ 
+```{r}
+pred_bag_r <- predict(bag_reg, test_reg)
+bag_r_mse  <- mean((pred_bag_r - test_reg$IRALCFY)^2)
+bag_r_rmse <- sqrt(bag_r_mse)
+ 
+cat("Bagging test MSE: ", round(bag_r_mse, 2), "\n")
+cat("Bagging test RMSE:", round(bag_r_rmse, 2), "days/year\n")
+```
+ 
+```{r}
+imp_bag_r <- as.data.frame(importance(bag_reg)) |>
+  rownames_to_column("Variable") |>
+  rename(PctIncMSE = `%IncMSE`) |>
+  arrange(desc(PctIncMSE)) |>
+  head(15)
+ 
+ggplot(imp_bag_r, aes(x = reorder(Variable, PctIncMSE),
+                      y = PctIncMSE)) +
+  geom_bar(stat = "identity", fill = "#2E45B8") +
+  coord_flip() +
+  labs(
+    title    = "Top 15 Predictors: Bagging",
+    subtitle = "Regression: Annual Alcohol Days (% Increase in MSE)",
+    x        = "Predictor",
+    y        = "% Increase in MSE"
+  ) +
+  theme(plot.title = element_text(face = "bold"),
+        axis.title = element_text(size = 10)) +
+  theme_economist()
+```
+ 
+**Overall:** Contrary to the typical pattern, bagging did not reduce RMSE relative to the single regression tree in this case (Bagging RMSE = 39.19 days vs. Single Tree RMSE = 37.65 days). The likely explanation is the small regression sample (n = 1,185 past-year drinkers), the severe right skew in the response, and very low variance explained (OOB % Var explained 10.65%). When the signal-to-noise ratio is this low, bootstrap averaging can increase prediction error rather than reduce it. The OOB curve confirms convergence, and the importance chart still identifies which variables most strongly predict drinking intensity among youth who already drink.
+ 
+## Regression Model Comparison
+ 
+```{r}
+compare_r <- data.frame(
+  Model     = c("Single Tree (Pruned)", "Bagging"),
+  Test_MSE  = round(c(tree_r_mse, bag_r_mse), 2),
+  Test_RMSE = round(c(tree_r_rmse, bag_r_rmse), 2)
+)
+ 
+print(compare_r)
+```
+ 
+```{r}
+ggplot(compare_r, aes(x = reorder(Model, -Test_RMSE),
+                      y = Test_RMSE, fill = Model)) +
+  geom_col(width = 0.4, show.legend = FALSE) +
+  scale_fill_manual(values = c(
+    "Single Tree (Pruned)" = "grey70",
+    "Bagging"              = "#2E45B8"
+  )) +
+  coord_flip() +
+  labs(
+    title    = "Model Comparison: Regression",
+    subtitle = "Annual Alcohol Days – Test RMSE (days/year)",
+    x = NULL,
+    y = "Test RMSE (days/year)"
+  ) +
+  theme(plot.title = element_text(face = "bold"),
+        axis.title = element_text(size = 10)) +
+  theme_economist()
+```
+ 
+**Comments**
+ 
++ Contrary to the expected pattern, bagging did not reduce RMSE relative to the single tree. 
++ The single tree (RMSE = 37.65 days) outperformed bagging (RMSE = 39.19 days). 
+  - With only 1,185 observations and very low signal (OOB % Var explained 10.65%), the variance introduced by bootstrap sampling outweighs the averaging benefit.
++ The remaining RMSE after bagging reflects the irreducible difficulty of predicting exact annual drinking frequency from survey attitudes and demographics.
++ Adding a random forest (mtry < p) or boosting (gbm with gaussian distribution) would be natural extensions to test whether further decorrelation or sequential correction reduces error.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
